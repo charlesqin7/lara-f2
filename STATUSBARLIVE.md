@@ -1,0 +1,279 @@
+# StatusBarLive：SpringBoard 驻留状态栏实时刷新（实验）
+
+这是基于 `Ping-2o/lara-f2` 的 **v2.0.4-terminus** 标签（`57f0b45`）的第一阶段实现：
+
+```text
+lara-f2 App
+  Run Exploit → Initialize System → Initialize RemoteCall
+  → 把 StatusBarLive-<hash>.dylib / StatusBarLive.json 写入 SpringBoard 可读路径
+  → 通过共享 SpringBoard RemoteCall 会话调用 dlopen()
+  → 可以退出 lara
+
+SpringBoard 进程内
+  StatusBarLive-<hash>.dylib
+  → 配置监视 timer（2 秒）：读取 StatusBarLive.json
+  → 采样 timer（启用时 1 秒）：本地采集电池温度 / 空闲 RAM / 网络计数
+  → 直接更新自己的 UIKit overlay，不需要 lara 存活
+```
+
+> ⚠️ 这是实验性代码，**尚未在真实 Xcode / iOS SDK / 真机上编译或运行**。当前开发环境是 Windows，没有 Apple 工具链或设备连接。下面关于设备行为的内容都是待验证项。
+
+---
+
+## 1. 当前实现状态
+
+### 1.1 `StatusBarLive-<hash>.dylib`
+
+- 模式：
+  - `probe`：不创建 UI，启用时每秒写一行心跳到 `StatusBarLive.log`；
+  - `statbar`：在状态栏**下方**显示悬浮 pill，内容为电池温度（默认 °C）+ 空闲 RAM，默认 2 秒刷新；
+  - `nsbar`：在状态栏下方显示下载/上传速率，默认 1 秒刷新。
+- 配置热加载：每 2 秒检查同目录 `StatusBarLive.json` 的 inode / mtime / size，变化后重新读取。
+- 身份隔离：dylib 计算自身文件内容的 FNV-1a 64 位哈希，并与配置里的 `dylib` 字段比较。哈希不匹配的旧实例会自行隐藏 overlay 并取消采样 timer，不会与新版本争抢显示。
+- 停止语义：`Stop / Hide` 把配置写成 `enabled: false`。实例隐藏 overlay、取消采样 timer、停止心跳日志；**2 秒配置监视器仍会运行**，因为卸载已加载的 Mach-O 镜像需要 respring。
+- 空值安全：IOKit / `host_statistics64` / `getifaddrs` 失败时显示 `--`；所有 UIKit 操作都在主线程。
+- 日志轮转：`StatusBarLive.log` 超过约 512 KB 时重开截断。
+- 网络统计：只累计 `en*`（Wi-Fi）和 `pdp_ip*`（蜂窝）且 `IFF_UP` 的接口，避免 VPN 的 `utun`/`ipsec` 等虚拟层重复计数；对 32 位 `if_data` 计数器按接口做回绕安全差分。
+- 场景适配：监听 scene 激活/停用/断开通知以及 `UIApplicationDidBecomeActiveNotification`，发现新的前台活跃 `UIWindowScene` 时重建窗口；窗口层级为 `UIWindowLevelStatusBar - 1`（低于系统状态栏，也低于 Alert），pill 放在状态栏下方，避免盖住时钟/电量。
+
+### 1.2 lara 端
+
+- `lara/classes/StatusBarLiveInstaller.{h,m}`：
+  - 使用**共享** `CHRemote` SpringBoard 会话（`ch_remote_get_session()`），并校验 session 非空、未损坏、目标存活、目标名确为 `SpringBoard`；
+  - 安装、停止、读取日志都包在 `ch_remote_begin_operation()` / `ch_remote_end_operation()` 里，生命周期切换 / Destroy Remotecall 会等待整个操作；
+  - dylib 以内容哈希命名 `StatusBarLive-<fnv64>.dylib`，**不覆盖可能已被 dlopen 映射的路径**；
+  - 首次安装后使用 `dlopen(path, RTLD_NOW | RTLD_NOLOAD)` 判断是否已加载；同一份二进制重复安装只原子更新配置，不重复加载；
+  - 对已存在或刚写入的 dylib，会再通过 SpringBoard 读取并校验大小与 FNV-1a 哈希后才 `dlopen`；已加载镜像校验失败时拒绝覆盖并提示 respring；
+  - 新/旧版本切换时，新二进制写入新路径，旧实例通过配置 `dylib` 字段自行停用；
+  - dylib 和配置都通过 SpringBoard 内的“临时文件 → `fsync` → `close` → `rename`”原子写入，临时文件使用 `O_CREAT | O_EXCL | O_NOFOLLOW`；
+  - 候选目录为 SpringBoard 的 `TMPDIR`，以及 `/var/tmp`、`/private/var/tmp` 回退；不再使用 `/tmp`；
+  - `dlopen` 失败时远程调用 `dlerror()` 返回实际错误；`dlerror()` / `TMPDIR` 读取失败不会被当成有效字符串；
+  - 提供 `StatusBarLiveReadLogTail`，在 SpringBoard 内 `open/lseek/read` 日志尾部（最多 4096 字节）并回传，不依赖 Filza/Files 访问 SpringBoard 容器。
+- `lara/views/app/StatusBarLiveSection.swift`：
+  - 模式选择、`Install / Apply Mode`、`Stop / Hide StatusBarLive`、`Read Log Tail`；
+  - 显示安装结果、dylib / config / log 路径；日志尾部在滚动文本区显示；
+  - 记住上次选择的模式和 log 路径（`@AppStorage`），重开 lara 后仍可读取日志。
+- 构建：
+  - `scripts/build_statusbarlive.sh`：用 `xcrun --sdk iphoneos clang` 构建独立 arm64e dylib，ad-hoc `codesign`，并打印 `codesign --verify`、SHA-256、`otool -L`；
+  - `scripts/build_ipa.sh`：构建 dylib 并复制到 `Payload/lara.app/StatusBarLive.dylib`；
+  - `.github/workflows/statusbarlive.yml`：手动 `workflow_dispatch`，上传 IPA、dylib、构建日志。
+
+### 1.3 尚未实现 / 仍有限制
+
+- 完整的 StatBar / NSBar / NiceBar Lite 设置页和全部布局参数；
+- NiceBar Lite 多 slot 实时数据（目前是 StatBar / NSBar 两个简化 pill）；
+- 息屏/锁屏期间暂停采样 timer（启用状态下数据 timer 仍会运行，可能影响少量电量）；
+- 在切换 App、锁屏/解锁、Control Center、通知等场景下 pill 是否始终可见，需要 iOS 27 真机验证；
+- AMFI / 代码签名绕过（PoC 必须先验证）；
+- 真正卸载已加载的 dylib（当前只能隐藏/停止，respring 后镜像消失）。
+
+---
+
+## 2. 构建
+
+需要 macOS + Xcode（带 iOS SDK，上游使用 Xcode latest-stable / macOS 26 runner）+ `ldid`（lara IPA 打包用）+ `xcpretty`。
+
+```bash
+cd lara-f2-terminus-2.0.4
+./scripts/build_ipa.sh
+```
+
+产物：
+
+- `build/lara.ipa`（内含 `Payload/lara.app/StatusBarLive.dylib`）
+- `build/StatusBarLive.dylib`（用于检查/单独调试）
+
+也可以在 GitHub Actions 手动触发 **statusbarlive-build** workflow，上传：
+
+- `lara-StatusBarLive.ipa`
+- `StatusBarLive.dylib`
+- `xcodebuild.log`
+
+### 2.1 先单独验证 dylib
+
+在完整 IPA 构建前，建议先运行：
+
+```bash
+./scripts/build_statusbarlive.sh
+file build/StatusBarLive.dylib
+otool -L build/StatusBarLive.dylib
+codesign -dv --verbose=4 build/StatusBarLive.dylib
+codesign --verify --strict --verbose=2 build/StatusBarLive.dylib
+```
+
+确认架构包含 arm64e、依赖只有系统框架、签名状态符合预期。
+
+### 2.2 签名说明（重要）
+
+`build_statusbarlive.sh` 默认对 dylib 做 ad-hoc 签名（`codesign --sign -`）。也可以用环境变量指定身份：
+
+```bash
+STATUSBARLIVE_SIGN_IDENTITY="Apple Development: ..." ./scripts/build_ipa.sh
+```
+
+注意：
+
+- `build_ipa.sh` 产出的是未最终签名的 IPA，`ldid` 只签 lara 主程序，不负责重签 app 根目录下的 `StatusBarLive.dylib`；
+- AltStore / SideStore / Sideloadly 等工具是否会把 app 根目录的裸 dylib 一并重签，取决于工具版本和配置；
+- 如果最终侧载产物里的 dylib 仍是 ad-hoc 签名，SpringBoard 的 AMFI 可能拒绝 `dlopen`；
+- 在设备验证前，请检查最终安装包/安装后的签名身份，不要把“dlopen 报代码签名错误”和“RemoteCall/装载逻辑失败”混为一类。
+
+检查打包产物：
+
+```bash
+unzip -l build/lara.ipa | grep StatusBarLive
+```
+
+若使用侧载工具重签，请在工具设置中确认会递归重签 embedded dylibs；否则需要手动把 dylib 纳入重签流程。
+
+---
+
+## 3. 真机测试（PoC-0，最先做）
+
+1. 安装构建/重签后的 IPA。
+2. 打开 lara，完成：
+   - **Run Exploit**
+   - **Initialize System**（按上游流程）
+   - **Initialize RemoteCall** → SpringBoard，确认 `rcready`。
+3. 滚动到 **StatusBarLive (experimental)**。
+4. 先选 **Probe (dlopen + 1 Hz heartbeat)**，点 **Install / Apply Mode**。
+5. 检查结果：
+   - 成功：`OK: StatusBarLive loaded in SpringBoard (probe)`，并给出 `dylib:`、`config:`、`log:` 路径；
+   - 失败：复制完整 `ERR:` 文本，尤其是 `dlopen:` 后面的 `dlerror`。
+6. 等 3–5 秒，点 **Read Log Tail**，应能看到：
+   ```text
+   [2026-12-29 18:00:01] [SBL] loaded pid=... hash=... config=...
+   [2026-12-29 18:00:01] [SBL] config mode=probe enabled=1 refresh=1.0 celsius=1 identityMatch=1
+   [2026-12-29 18:00:02] [probe] tick=1
+   [2026-12-29 18:00:03] [probe] tick=2
+   ```
+7. 离开 lara（回桌面/切到别的 App），等 30–60 秒后回来，再次点 **Read Log Tail**，确认日志继续增长。
+8. 在 App Switcher 中划掉 lara，重新打开（如需要重新执行 Run Exploit / RemoteCall），再次读取日志。若仍在增长，说明 **SpringBoard 驻留定时器成立**（但视觉 overlay 是否跨 App 可见仍需单独验证）。
+9. 再测试：
+   - 同一二进制重复 Install：应返回 `OK: StatusBarLive was already loaded; config updated (...)`，不重复 dlopen；
+   - `StatBar`：应显示类似 `35.2°C · 2.15GB` 的 pill；
+   - `NSBar`：应显示类似 `D:1.20M/s U:0.20M/s` 的 pill；
+   - 切换 App、锁屏再解锁、旋转屏幕，观察 pill 是否仍可见、数字是否更新；
+   - `Stop / Hide`：overlay 消失，日志不再有新的 probe tick（配置监视器仍保留）；
+   - respring 后：dylib/overlay 消失；文件仍在，可重新安装。
+
+建议先只装 Probe，**不要一上来就装 live 模式**：Probe 的失败只影响日志，live 模式失败可能影响 SpringBoard UI。
+
+---
+
+## 4. 日志、路径与配置
+
+安装器依次尝试：
+
+1. SpringBoard 进程的 `TMPDIR`
+2. `/var/tmp`
+3. `/private/var/tmp`
+
+成功目录中会放置：
+
+- `StatusBarLive-<fnv64>.dylib`
+- `StatusBarLive.json`
+- `StatusBarLive.log`（dylib 启动后创建/轮转）
+
+`StatusBarLive.json` 示例：
+
+```json
+{
+  "enabled": true,
+  "mode": "statbar",
+  "refresh": 2.0,
+  "celsius": true,
+  "dylib": "0123456789abcdef"
+}
+```
+
+- `dylib`：dylib 自身文件内容的 FNV-1a 64 位哈希；不匹配的实例会停用自己。
+- `mode`：`probe`、`statbar`、`nsbar`。
+- `refresh` 限制在 1.0–30.0 秒，数据 timer 固定 1 秒，采样按 `round(refresh)` 个 tick 执行。
+- 配置监视器每 2 秒读一次；配置变化最多约 2 秒生效（不需要重新 dlopen）。
+- 安装器先 dlopen，再原子写配置；首次加载的 dylib 会先处于 disabled，配置写入后自动启用。
+- 旧版本的 dylib 文件会保留在目录中（不删除、不覆盖）；配置里的 `dylib` 字段只允许当前哈希的实例活动，旧实例会自动停用。respring 后旧镜像不再加载。
+
+`Read Log Tail` 只读取 `StatusBarLive.log` 最后 4096 字节；日志按约 512 KB 轮转。
+
+---
+
+## 5. 失败排查
+
+| 现象 | 含义 / 下一步 |
+|---|---|
+| `ERR: RemoteCall session is not initialized` | 先完成 Run Exploit → Initialize System → Initialize RemoteCall |
+| `ERR: RemoteCall session is broken` / `target is not alive` / `targets ... not SpringBoard` | 会话已损坏或目标不是 SpringBoard；respring 后重新初始化 |
+| `ERR: RemoteCall is draining or suspended` | lara 正在后台切换/清理；回到前台稳定后再点 |
+| `ERR: StatusBarLive.dylib is not bundled in this build` | 构建时没运行 `scripts/build_statusbarlive.sh`，或 IPA 没打包进 dylib；重跑 `scripts/build_ipa.sh` |
+| `... dlopen: ... code signature ...` / AMFI 相关 | **关键门槛失败**：SpringBoard 不接受这个 dylib 的签名。先确认最终侧载产物里的 dylib 已被重签；仍失败则需要另行研究签名/trustcache/TweakCore 注入，不要先调 UI |
+| `...dlopen: ...` / 结果里出现 `size mismatch`、`content hash mismatch`、`verify ...` | 同名文件损坏或被替换。未加载的路径会被原子重写并重新校验；若提示 `already-loaded dylib failed verification`，说明已加载镜像与磁盘内容不一致，需 respring 后再安装 |
+| `OK` 但 `Read Log Tail` 为空 | 再等 2–3 秒；首次加载在配置写入后最多约 2 秒才启用；检查日志是否有 `config file missing` / `parse failed` / `identityMatch=0` |
+| 日志有 `[probe] tick` 但 live pill 不可见 | timer 正常；问题在 UIWindow/UIWindowScene/WindowLevel。记录场景切换、锁屏、Control Center 下的行为，先不要宣称跨 App 可见 |
+| 结果 `OK` 但没有 `[statbar]`/`[nsbar]` tick | 检查日志 `[SBL] config ... identityMatch=...` 和 `mode`；确认写入 config 的哈希与 dylib 文件一致 |
+| 安装后立即 respring/崩溃 | 停止在该模式继续测试；respring 后 dylib 消失。保留 `xcodebuild.log`、应用日志与该 dylib 的哈希/签名信息 |
+
+---
+
+## 6. 代码结构
+
+新增/修改文件：
+
+```text
+StatusBarLive/StatusBarLive.m                     # 独立 arm64e dylib 源码
+scripts/build_statusbarlive.sh                    # 构建 + 签名 + 验证 dylib
+scripts/build_ipa.sh                             # 构建 dylib 并打包进 lara.app
+lara/classes/StatusBarLiveInstaller.h/.m          # 共享会话 + 原子 staging + dlopen + 日志回读
+lara/views/app/StatusBarLiveSection.swift         # 安装/停止/读日志 UI
+lara/views/app/ContentView.swift                  # 加入 StatusBarLiveSection()
+lara/lara-Bridging-Header.h                       # 引入 StatusBarLiveInstaller.h
+.github/workflows/statusbarlive.yml               # macOS CI 构建 IPA + dylib
+STATUSBARLIVE.md                                  # 本文件
+```
+
+实现参考：
+
+- lara-f2 现有状态栏数据采集与布局思路：`lara/classes/cyanide_status/statbar.m`、`nsbar.m`、`nicebarlite.m`；
+- 共享会话与操作门控：`lara/classes/cyanide_home/CHRemote.h` / `CHRemote.m`；
+- 现有 RemoteCall API：`lara/kexploit/TaskRop/RemoteCall.h`；
+- 上游生命周期（说明为什么刷新必须移到 SpringBoard）：`lara/classes/laramgr.swift` 的 `suspendForBackground` 会 `cy_stop_all_status_overlays()` 并销毁 RemoteCall。
+
+---
+
+## 7. 已知风险
+
+- **AMFI/代码签名**：最大未知，必须先验证。
+- **SpringBoard 场景/窗口**：UIWindow 绑定到创建时的 `UIWindowScene`。代码会在检测到新的前台活跃场景时重建窗口，但 SpringBoard 自身的 scene 生命周期、跨 App 合成、锁屏/解锁在 iOS 27.0.1 上尚未验证；pill 仍可能在某些场景不可见。
+- **UI 遮挡**：pill 位于状态栏下方的左上区域，层级 `UIWindowLevelStatusBar - 1`。它不盖住状态栏窗口，但可能遮挡部分 App 导航栏内容；`userInteractionEnabled = NO` 只避免触摸拦截。
+- **PAC/MTE**：dylib 使用 dyld 正常加载 + Objective-C/UIKit；不要引入裸 shellcode 或伪造 IMP 的改动。
+- **SpringBoard 稳定性**：dylib 崩溃就是 SpringBoard 崩溃。当前代码尽量保守（主线程 UI、timer 队列采样、空值跳过、原子配置、失败时停用采样），但仍是实验性。
+- **没有息屏暂停**：启用状态下数据 timer 仍每秒运行，会增加少量耗电。
+- **不能卸载**：Stop 仅停用 overlay/采样，配置监视器仍需运行，直到 respring；respring 后 dylib 消失。
+- **构建产物签名**：ad-hoc dylib 和最终侧载重签是两件事；未验证最终 IPA 中 dylib 的签名身份。
+- **共享目录回退**：优先使用 SpringBoard 的 TMPDIR；回退到 `/var/tmp` / `/private/var/tmp` 时文件位于共享可写目录。文件名含内容哈希，临时文件用 `O_EXCL|O_NOFOLLOW`、最终以原子 rename 发布，并在 dlopen 前通过 SpringBoard 回读校验大小与 FNV 哈希；仍需在设备上确认这些目录的权限模型。
+- **文档/上游变化**：基于 `v2.0.4-terminus`（`57f0b45`，terminus-only 预发布分支，非 main）。上游后续版本可能改变 RemoteCall/生命周期 API，合入前请重新检查。
+
+---
+
+## 8. 独立审查与已修复项
+
+独立 review agent 对 `lara-f2-terminus-2.0.4` 的本地改动给出“不通过，不能直接进入设备验证”的初版结论，发现并确认：
+
+- **Blocker**：`SBLReadNetBytes` 形参与局部变量同名（Clang `redefinition`）——已改为显式输入/输出参数并重写网络统计；
+- **Blocker**：安装入口错误依赖 `remote_call_has_local_state()`（只检查 `gCYProc`）——已改用共享 `CHRemote` 会话；
+- **High**：安装/停止未纳入整段 operation drain——已加 `ch_remote_begin_operation/end_operation`；
+- **High**：重复安装覆盖已映射 dylib、旧实例继续运行——已改为内容哈希文件名 + 配置身份字段；
+- **High**：UIWindow 只绑定首次场景——已加场景通知与重建，但仍需真机验证；
+- **Medium**：配置非原子、网络计数器回绕/虚拟接口重复计数、窗口层级过高、Stop 只隐藏 UI、probe 日志无法回读、共享目录路径风险、签名链不完整；以及若干 Low（open 返回值符号判断、远程字符串截断、fsync/close 检查、RTLD_LOCAL、日志轮转、定时器创建检查等）——代码中已逐项处理；
+- **文档**：已按实际行为更新（Stop 不等于卸载、日志需用 Read Log Tail、窗口位置/场景限制、最终重签要求）。
+
+仍需注意：本环境无法运行 Xcode/Apple Clang，也不能真机验证；review agent 报告中要求真实构建和设备确认的项目（AMFI、场景可见性、不同重签工具行为）必须在 Mac/设备上继续验证。
+
+---
+
+## 9. 下一步建议
+
+先做 PoC-0，把 `dlopen`/签名/日志结果反馈回来：
+
+1. **真实 Xcode 构建通过 + Probe tick 持续 + Read Log Tail 可读** → 继续调 StatBar/NSBar 布局、场景迁移、息屏暂停、NiceBar Lite 迁移；
+2. **dlopen 被 AMFI 拒绝** → 先检查最终 IPA 中 dylib 是否被重签；仍拒绝则停止在 UI 上投入，研究 TweakCore/注入栈或 trustcache 方案，或接受降级方案（静态状态栏 / Live Activity）。

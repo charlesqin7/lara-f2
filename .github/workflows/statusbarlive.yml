@@ -1,0 +1,64 @@
+name: statusbarlive-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: setup xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: show xcode version
+        run: |
+          xcodebuild -version
+          sw_vers
+
+      - name: install tools
+        run: |
+          brew install ldid xcpretty || true
+          command -v ldid && ldid -V 2>/dev/null || true
+          command -v xcpretty || true
+
+      - name: build StatusBarLive.dylib + lara IPA
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_ipa.sh scripts/build_statusbarlive.sh
+          set +e
+          ./scripts/build_ipa.sh 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "==== build errors ===="
+            grep -E 'error:|fatal |BUILD FAILED|undefined symbol|Error:' build.log | tail -100 || true
+            tail -60 build.log
+            exit "$rc"
+          fi
+
+      - name: collect artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -f build/lara.ipa dist/lara-StatusBarLive.ipa
+          cp -f build/StatusBarLive.dylib dist/StatusBarLive.dylib
+          cp -f build.log dist/xcodebuild.log
+          ls -la dist
+          test -f dist/lara-StatusBarLive.ipa
+          test -f dist/StatusBarLive.dylib
+
+      - name: upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lara-StatusBarLive-unsigned
+          path: dist/*
+          if-no-files-found: error

@@ -26,6 +26,7 @@ struct ContentView: View {
                 AlertsSection
                 KRWSection
                 RCSection
+                StatusBarLiveSection()
                 ActionsSection
                 DebugSection
                 InlineLogsView()
