@@ -259,7 +259,7 @@ STATUSBARLIVE.md                                  # 本文件
 
 ## 8. 独立审查与修复状态
 
-独立第三方 review agent 只读审查了 `lara-f2-terminus-2.0.4` 中 `57f0b45..HEAD` 的全部本地改动（10 个唯一文件）、构建脚本、workflow、文档和导出补丁。第一轮结论为“不通过，不能直接进入设备验证”，第二轮确认 **没有剩余 Blocker**，可以进入真实 Xcode 构建阶段。两轮均未代跑真实 Apple Clang/Xcode/真机。
+独立第三方 review agent 只读审查了 `lara-f2-terminus-2.0.4` 中 `57f0b45..HEAD` 的全部本地改动（10 个唯一文件）、构建脚本、workflow、文档和导出补丁。第一轮结论为“不通过，不能直接进入设备验证”，第二轮确认没有剩余 Blocker；第三轮又发现并修复了 session latch 的 High 问题。最终复核结论为：**没有剩余确定性 Blocker 或 High 新问题**，可以进入真实 Xcode 构建阶段，但仍保留下面的 M-1 Medium 和外部/真机验证项。各轮均未代跑真实 Apple Clang/Xcode/真机。
 
 ### 第一轮发现及当前状态
 
