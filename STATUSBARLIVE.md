@@ -33,7 +33,7 @@ SpringBoard 进程内
 - 停止语义：`Stop / Hide` 把配置写成 `enabled: false`。实例隐藏 overlay、取消采样 timer、停止心跳日志；**2 秒配置监视器仍会运行**，因为卸载已加载的 Mach-O 镜像需要 respring。
 - 空值安全：IOKit / `host_statistics64` / `getifaddrs` 失败时显示 `--`；所有 UIKit 操作都在主线程。
 - 日志轮转：`StatusBarLive.log` 超过约 512 KB 时重开截断。
-- 网络统计：只累计 `en*`（Wi-Fi）和 `pdp_ip*`（蜂窝）且 `IFF_UP` 的接口，避免 VPN 的 `utun`/`ipsec` 等虚拟层重复计数；对 32 位 `if_data` 计数器按接口做回绕安全差分，并把中段计数骤降按接口重置处理（避免虚假 GB 级尖峰）；重新进入 nsbar 时清空静态基线。
+- 网络统计：只累计 `en*`（Wi-Fi）和 `pdp_ip*`（蜂窝）且 `IFF_UP` 的接口，避免 VPN 的 `utun`/`ipsec` 等虚拟层重复计数；对 32 位 `if_data` 计数器按接口做回绕安全差分，并把中段计数骤降按接口重置处理（避免虚假 GB 级尖峰）；重新进入 nsbar 时清空静态基线。该“回绕 vs 重置”判定是启发式，在高速流量且 refresh 较大时仍可能有一次偏差；默认 nsbar 1 秒刷新可降低概率。
 - 场景适配：监听 scene 激活/停用/断开通知以及 `UIApplicationDidBecomeActiveNotification`，发现新的前台活跃 `UIWindowScene` 时重建窗口；窗口层级为 `UIWindowLevelStatusBar - 1`（低于系统状态栏，也低于 Alert），pill 放在状态栏下方，避免盖住时钟/电量。
 
 ### 1.2 lara 端
@@ -283,7 +283,7 @@ STATUSBARLIVE.md                                  # 本文件
 
 | 项目 | 状态 | 说明 |
 |---|---|---|
-| High：其他功能可在 SBL 操作中途直接换绑共享 session | 已加固，残余理论窗口 | 三个公开入口互斥串行化；每个 RPC/内存读写包装前重新校验 expected session；若发现换绑会中止并返回错误。其他模块在“最后一次检查”和实际 RPC 之间的极端并发换绑无法由本层彻底消除 |
+| High：其他功能可在 SBL 操作中途直接换绑共享 session | 已加固，残余理论窗口 | 三个公开入口互斥串行化；每个 RPC/内存读写包装前重新校验 expected session；一旦检测到丢失，本次操作后续所有 wrapper（包括清理）永久拒绝并返回错误。其他模块在“最后一次检查”和实际 RPC 之间的极端并发换绑仍无法由本层彻底消除 |
 | High：跨 App/锁屏视觉可见性 | 未关闭（需真机） | 已加通知和窗口重建；timer 继续写日志不等于 pill 可见，两者必须分开测试 |
 | Medium：跨候选目录旧实例不会自动停用 | 已修（依赖 realpath 成功） | 候选目录经 SpringBoard `realpath` 规范化去重；安装成功后把其他目录的旧配置置为 disabled。若 realpath 失败则跳过并在结果中给 warning |
 | Medium：共享目录 + FNV + TOCTOU | 部分关闭 | 已改 SHA-256、回读校验；`/var/tmp` 回退的 TOCTOU 与目录权限模型仍需设备确认 |
@@ -294,6 +294,8 @@ STATUSBARLIVE.md                                  # 本文件
 | Low：Frameworks 文件存在但为空时不继续回退 | 已修 | 只有成功读到非空数据才返回，否则继续根目录/Documents 回退 |
 
 仍需注意：本环境无法运行 Xcode/Apple Clang，也不能真机验证；review agent 报告中要求真实构建和设备确认的项目（AMFI、场景可见性、不同重签工具行为、共享目录 TOCTOU）必须在 Mac/设备上继续验证。
+
+第三轮复核补充：`sbl_session_is_expected()` 已同时检查 latch，一旦检测到 session 换绑，本次操作的后续调用（含 cleanup）都会失败而不是在 session 恢复后继续；远程字符串分配也改为两次受检查的 RPC（malloc + 写入），不再依赖 `r_alloc_str` 内部未单独检查的写入。但检查与 RPC 之间仍不是原子的，因此这仍属于缓解措施，不是强并发安全保证。操作进行中不要同时使用其他会直接 `ch_remote_set_session()` 的功能。
 
 ---
 

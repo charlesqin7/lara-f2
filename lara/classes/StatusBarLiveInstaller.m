@@ -46,6 +46,7 @@ static BOOL gSBLSessionLost = NO;
 
 static BOOL sbl_session_is_expected(void) {
     RemoteCall *expected = gSBLExpectedSession;
+    if (gSBLSessionLost) return NO;
     return expected != nil && ch_remote_get_session() == expected;
 }
 
@@ -67,22 +68,6 @@ static uint64_t sbl_rc(const char *fn, uint64_t a0, uint64_t a1,
     return sbl_call8(fn, a0, a1, a2, a3, 0, 0, 0, 0);
 }
 
-static uint64_t sbl_alloc_str(const char *s) {
-    if (!sbl_session_is_expected()) {
-        gSBLSessionLost = YES;
-        return 0;
-    }
-    return r_alloc_str(s);
-}
-
-static void sbl_free_remote(uint64_t ptr) {
-    if (!sbl_session_is_expected()) {
-        gSBLSessionLost = YES;
-        return;
-    }
-    r_free(ptr);
-}
-
 static bool sbl_read_remote(uint64_t src, void *dst, uint64_t size) {
     if (!sbl_session_is_expected()) {
         gSBLSessionLost = YES;
@@ -97,6 +82,33 @@ static bool sbl_write_remote(uint64_t dst, const void *src, uint64_t size) {
         return false;
     }
     return ch_remote_write(dst, src, size);
+}
+
+static void sbl_free_remote(uint64_t ptr) {
+    if (!ptr) return;
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return;
+    }
+    sbl_call8("free", ptr, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/// Allocates a NUL-terminated remote string using checked RPCs for both the
+/// malloc and the memory copy (r_alloc_str's internal copy is not re-checked).
+static uint64_t sbl_alloc_str(const char *s) {
+    if (!s) return 0;
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return 0;
+    }
+    size_t length = strlen(s) + 1;
+    uint64_t mem = sbl_call8("malloc", (uint64_t)length, 0, 0, 0, 0, 0, 0, 0);
+    if (!mem || !r_last_call_ok()) return 0;
+    if (!sbl_write_remote(mem, s, (uint64_t)length)) {
+        sbl_free_remote(mem);
+        return 0;
+    }
+    return mem;
 }
 
 /// Reads a NUL-terminated remote string. Returns nil on any failed read; a
