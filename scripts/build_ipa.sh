@@ -36,8 +36,9 @@ cp -R "$APP_PATH" "$PWD/build/Payload/"
 plutil -replace UIFileSharingEnabled -bool YES "$PWD/build/Payload/lara.app/Info.plist"
 
 if [ -f "$PWD/build/StatusBarLive.dylib" ]; then
-  cp -f "$PWD/build/StatusBarLive.dylib" "$PWD/build/Payload/lara.app/StatusBarLive.dylib"
-  echo "[StatusBarLive] bundled build/StatusBarLive.dylib"
+  mkdir -p "$PWD/build/Payload/lara.app/Frameworks"
+  cp -f "$PWD/build/StatusBarLive.dylib" "$PWD/build/Payload/lara.app/Frameworks/StatusBarLive.dylib"
+  echo "[StatusBarLive] bundled build/StatusBarLive.dylib in lara.app/Frameworks"
 else
   echo "ERROR: build/StatusBarLive.dylib was not produced" >&2
   exit 1

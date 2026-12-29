@@ -55,7 +55,7 @@ SpringBoard 进程内
   - 记住上次选择的模式和 log 路径（`@AppStorage`），重开 lara 后仍可读取日志。
 - 构建：
   - `scripts/build_statusbarlive.sh`：用 `xcrun --sdk iphoneos clang` 构建独立 arm64e dylib，ad-hoc `codesign`，并打印 `codesign --verify`、SHA-256、`otool -L`；
-  - `scripts/build_ipa.sh`：构建 dylib 并复制到 `Payload/lara.app/StatusBarLive.dylib`；
+  - `scripts/build_ipa.sh`：构建 dylib 并复制到 `Payload/lara.app/Frameworks/StatusBarLive.dylib`（与上游其他嵌入 dylib 的目录一致，便于侧载工具递归重签）；
   - `.github/workflows/statusbarlive.yml`：手动 `workflow_dispatch`，上传 IPA、dylib、构建日志。
 
 ### 1.3 尚未实现 / 仍有限制
@@ -80,7 +80,7 @@ cd lara-f2-terminus-2.0.4
 
 产物：
 
-- `build/lara.ipa`（内含 `Payload/lara.app/StatusBarLive.dylib`）
+- `build/lara.ipa`（内含 `Payload/lara.app/Frameworks/StatusBarLive.dylib`）
 - `build/StatusBarLive.dylib`（用于检查/单独调试）
 
 也可以在 GitHub Actions 手动触发 **statusbarlive-build** workflow，上传：
@@ -113,8 +113,8 @@ STATUSBARLIVE_SIGN_IDENTITY="Apple Development: ..." ./scripts/build_ipa.sh
 
 注意：
 
-- `build_ipa.sh` 产出的是未最终签名的 IPA，`ldid` 只签 lara 主程序，不负责重签 app 根目录下的 `StatusBarLive.dylib`；
-- AltStore / SideStore / Sideloadly 等工具是否会把 app 根目录的裸 dylib 一并重签，取决于工具版本和配置；
+- `build_ipa.sh` 产出的是未最终签名的 IPA，`ldid` 只签 lara 主程序，不负责重签 `Frameworks/StatusBarLive.dylib`；
+- 已把 dylib 放进 `Frameworks/`，但 AltStore / SideStore / Sideloadly 等工具是否递归重签其中的 flat dylib，仍取决于工具版本和配置；
 - 如果最终侧载产物里的 dylib 仍是 ad-hoc 签名，SpringBoard 的 AMFI 可能拒绝 `dlopen`；
 - 在设备验证前，请检查最终安装包/安装后的签名身份，不要把“dlopen 报代码签名错误”和“RemoteCall/装载逻辑失败”混为一类。
 

@@ -356,6 +356,20 @@ static NSData * _Nullable sbl_config_data(NSString *mode, BOOL enabled,
 }
 
 static NSData * _Nullable sbl_bundled_dylib(void) {
+    NSString *bundlePath = [NSBundle mainBundle].bundlePath;
+    // build_ipa.sh places the flat dylib in Frameworks/ (the same place as
+    // lara's other embedded dylibs) so side-loading re-sign tools see it as
+    // nested code. Keep root/Documents fallbacks for local debug builds.
+    NSArray<NSString *> *candidates = @[
+        [bundlePath stringByAppendingPathComponent:@"Frameworks/StatusBarLive.dylib"],
+        [bundlePath stringByAppendingPathComponent:@"StatusBarLive.dylib"],
+    ];
+    for (NSString *candidate in candidates) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+            return [NSData dataWithContentsOfFile:candidate];
+        }
+    }
+
     NSString *path = [[NSBundle mainBundle] pathForResource:SBL_DYLIB_RESOURCE
                                                      ofType:@"dylib"];
     if (!path.length) {
