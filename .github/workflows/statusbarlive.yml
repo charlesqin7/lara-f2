@@ -29,9 +29,10 @@ jobs:
 
       - name: install tools
         run: |
-          brew install ldid xcpretty || true
-          command -v ldid && ldid -V 2>/dev/null || true
-          command -v xcpretty || true
+          brew install ldid
+          command -v xcpretty >/dev/null 2>&1 || gem install xcpretty --no-document
+          command -v ldid
+          command -v xcpretty
 
       - name: build StatusBarLive.dylib + lara IPA
         run: |
