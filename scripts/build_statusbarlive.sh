@@ -36,6 +36,7 @@ xcrun --sdk iphoneos clang \
   -framework UIKit \
   -framework IOKit \
   -framework CoreFoundation \
+  -framework CoreGraphics \
   -framework QuartzCore \
   -Wl,-install_name,@rpath/StatusBarLive.dylib \
   -Wno-deprecated-declarations \
