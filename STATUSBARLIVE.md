@@ -16,7 +16,7 @@ SpringBoard 进程内
   → 直接更新自己的 UIKit overlay，不需要 lara 存活
 ```
 
-> ⚠️ 这是实验性代码，**尚未在真实 Xcode / iOS SDK / 真机上编译或运行**。当前开发环境是 Windows，没有 Apple 工具链或设备连接。下面关于设备行为的内容都是待验证项。
+> ⚠️ 这是实验性代码。**已通过 GitHub Actions `macos-26-intel` 完成编译和 IPA 打包（Xcode 26.6 / iPhoneOS 26.5 SDK），但尚未在真机上运行或验证。** 本地开发环境是 Windows，没有 Apple 工具链或设备连接；下面涉及设备行为的内容仍是待验证项。
 
 ---
 
@@ -293,15 +293,22 @@ STATUSBARLIVE.md                                  # 本文件
 | Low：接口重置被当成回绕、停用后静态基线未清 | 已修 | 中段骤降按重置处理；进入/重启 nsbar 时清空基线 |
 | Low：Frameworks 文件存在但为空时不继续回退 | 已修 | 只有成功读到非空数据才返回，否则继续根目录/Documents 回退 |
 
-仍需注意：本环境无法运行 Xcode/Apple Clang，也不能真机验证；review agent 报告中要求真实构建和设备确认的项目（AMFI、场景可见性、不同重签工具行为、共享目录 TOCTOU）必须在 Mac/设备上继续验证。
+仍需注意：本机无法运行 Xcode/Apple Clang；实际编译已由 GitHub Actions 完成，但真机尚未验证。review agent 报告中要求设备确认的项目（AMFI、场景可见性、不同重签工具行为、共享目录 TOCTOU）必须在真机上继续验证。
 
 第三轮复核补充：`sbl_session_is_expected()` 已同时检查 latch，一旦检测到 session 换绑，本次操作的后续调用（含 cleanup）都会失败而不是在 session 恢复后继续；远程字符串分配也改为两次受检查的 RPC（malloc + 写入），不再依赖 `r_alloc_str` 内部未单独检查的写入。但检查与 RPC 之间仍不是原子的，因此这仍属于缓解措施，不是强并发安全保证。操作进行中不要同时使用其他会直接 `ch_remote_set_session()` 的功能。
+
+### 实际 CI 构建验证（macos-26-intel）
+
+- GitHub Actions run [52518173902](https://github.com/charlesqin7/lara-f2/actions/runs/52518173902)，runner `macos-26-intel`，Xcode 26.6 / iPhoneOS 26.5 SDK，构建成功。
+- 首次构建发现 dylib 未链接 `CoreGraphics`（`CGRectZero` 未定义）；`scripts/build_statusbarlive.sh` 已补 `-framework CoreGraphics`。
+- 第二次构建发现 workflow 把 `ldid xcpretty` 合并在一个 `brew install` 中，`xcpretty` 公式不存在导致 `ldid` 也未安装；已拆分为独立安装 `ldid`，`xcpretty` 已存在则跳过。
+- 成功构建产物：dylib 为 `Mach-O 64-bit dynamically linked shared library arm64e`，ad-hoc `codesign --verify --strict` 通过；IPA 内 `Frameworks/StatusBarLive.dylib` 存在，且 SHA-256 与独立 dylib 一致。
 
 ---
 
 ## 9. 下一步建议
 
-先做 PoC-0，把 `dlopen`/签名/日志结果反馈回来：
+CI 构建已通过（`macos-26-intel`），下一步直接做真机 PoC-0，把 `dlopen`/签名/日志结果反馈回来：
 
-1. **真实 Xcode 构建通过 + Probe tick 持续 + Read Log Tail 可读** → 继续调 StatBar/NSBar 布局、场景迁移、息屏暂停、NiceBar Lite 迁移；
+1. **Probe tick 持续 + Read Log Tail 可读** → 继续调 StatBar/NSBar 布局、场景迁移、息屏暂停、NiceBar Lite 迁移；
 2. **dlopen 被 AMFI 拒绝** → 先检查最终 IPA 中 dylib 是否被重签；仍拒绝则停止在 UI 上投入，研究 TweakCore/注入栈或 trustcache 方案，或接受降级方案（静态状态栏 / Live Activity）。
