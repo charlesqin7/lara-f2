@@ -57,7 +57,7 @@ SpringBoard 进程内
 - 构建：
   - `scripts/build_statusbarlive.sh`：用 `xcrun --sdk iphoneos clang` 构建独立 arm64e dylib，ad-hoc `codesign`，并打印 `codesign --verify`、SHA-256、`otool -L`；
   - `scripts/build_ipa.sh`：构建 dylib 并复制到 `Payload/lara.app/Frameworks/StatusBarLive.dylib`（与上游其他嵌入 dylib 的目录一致，便于侧载工具递归重签）；
-  - `.github/workflows/statusbarlive.yml`：手动 `workflow_dispatch`，上传 IPA、dylib、构建日志。
+  - `.github/workflows/statusbarlive.yml`：`macos-26-intel` runner；向 `statusbar-live-v2.0.4` 分支推送时自动触发，也支持手动 `workflow_dispatch`，上传 IPA、dylib、构建日志。
 
 ### 1.3 尚未实现 / 仍有限制
 
@@ -84,7 +84,7 @@ cd lara-f2-terminus-2.0.4
 - `build/lara.ipa`（内含 `Payload/lara.app/Frameworks/StatusBarLive.dylib`）
 - `build/StatusBarLive.dylib`（用于检查/单独调试）
 
-也可以在 GitHub Actions 手动触发 **statusbarlive-build** workflow，上传：
+也可以使用 GitHub Actions 的 **statusbarlive-build** workflow（runner 为 `macos-26-intel`）。向 `statusbar-live-v2.0.4` 分支推送会自动触发，也可以手动 `workflow_dispatch`。上传：
 
 - `lara-StatusBarLive.ipa`
 - `StatusBarLive.dylib`
@@ -229,7 +229,7 @@ lara/classes/StatusBarLiveInstaller.h/.m          # 共享会话 + 原子 stagin
 lara/views/app/StatusBarLiveSection.swift         # 安装/停止/读日志 UI
 lara/views/app/ContentView.swift                  # 加入 StatusBarLiveSection()
 lara/lara-Bridging-Header.h                       # 引入 StatusBarLiveInstaller.h
-.github/workflows/statusbarlive.yml               # macOS CI 构建 IPA + dylib
+.github/workflows/statusbarlive.yml               # macos-26-intel CI 构建 IPA + dylib
 STATUSBARLIVE.md                                  # 本文件
 ```
 

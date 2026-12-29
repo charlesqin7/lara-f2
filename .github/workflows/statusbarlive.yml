@@ -2,13 +2,16 @@ name: statusbarlive-build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - statusbar-live-v2.0.4
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: checkout
