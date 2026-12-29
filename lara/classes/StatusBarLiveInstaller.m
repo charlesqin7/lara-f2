@@ -2,13 +2,13 @@
 //  StatusBarLiveInstaller.m
 //  lara
 //
-//  Stages StatusBarLive-<content-hash>.dylib and a small JSON config in the
+//  Stages StatusBarLive-<sha256>.dylib and a small JSON config in the
 //  SpringBoard sandbox (its own TMPDIR, falling back to /var/tmp), then calls
 //  dlopen() through lara's shared SpringBoard RemoteCall session.
 //
 //  Design constraints:
 //  - Never overwrite a dylib path that may already be mapped: the filename is
-//    derived from the local bundled dylib's FNV-1a hash. A different build gets
+//    derived from the local bundled dylib's SHA-256 hash. A different build gets
 //    a different path; the JSON config's "dylib" field tells older instances to
 //    disable themselves.
 //  - Every public entry point is wrapped in
@@ -22,8 +22,10 @@
 #import "cyanide_home/CHRemote.h"
 
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
 #import <fcntl.h>
+#import <pthread.h>
 #import <stdint.h>
 #import <stdio.h>
 #import <stdlib.h>
@@ -37,12 +39,64 @@
 #define SBL_LOG_FILE @"StatusBarLive.log"
 #define SBL_LAST_DIR_KEY @"StatusBarLiveLastStagingDir"
 #define SBL_MAX_LOG_TAIL 4096
-#define SBL_FNV_OFFSET 14695981039346656037ULL
-#define SBL_FNV_PRIME 1099511628211ULL
+
+static pthread_mutex_t gSBLOperationMutex = PTHREAD_MUTEX_INITIALIZER;
+static RemoteCall *gSBLExpectedSession = nil;
+static BOOL gSBLSessionLost = NO;
+
+static BOOL sbl_session_is_expected(void) {
+    RemoteCall *expected = gSBLExpectedSession;
+    return expected != nil && ch_remote_get_session() == expected;
+}
+
+/// Re-checks the shared session before every RPC. The operation gate protects
+/// against lifecycle teardown; this guard additionally catches unrelated code
+/// that directly calls ch_remote_set_session() while an SBL operation runs.
+static uint64_t sbl_call8(const char *fn, uint64_t a0, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                          uint64_t a7) {
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return 0;
+    }
+    return r_dlsym_call(SBL_TIMEOUT, fn, a0, a1, a2, a3, a4, a5, a6, a7);
+}
 
 static uint64_t sbl_rc(const char *fn, uint64_t a0, uint64_t a1,
                        uint64_t a2, uint64_t a3) {
-    return r_dlsym_call(SBL_TIMEOUT, fn, a0, a1, a2, a3, 0, 0, 0, 0);
+    return sbl_call8(fn, a0, a1, a2, a3, 0, 0, 0, 0);
+}
+
+static uint64_t sbl_alloc_str(const char *s) {
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return 0;
+    }
+    return r_alloc_str(s);
+}
+
+static void sbl_free_remote(uint64_t ptr) {
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return;
+    }
+    r_free(ptr);
+}
+
+static bool sbl_read_remote(uint64_t src, void *dst, uint64_t size) {
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return false;
+    }
+    return ch_remote_read(src, dst, size);
+}
+
+static bool sbl_write_remote(uint64_t dst, const void *src, uint64_t size) {
+    if (!sbl_session_is_expected()) {
+        gSBLSessionLost = YES;
+        return false;
+    }
+    return ch_remote_write(dst, src, size);
 }
 
 /// Reads a NUL-terminated remote string. Returns nil on any failed read; a
@@ -60,7 +114,7 @@ static NSString * _Nullable sbl_remote_cstr(uint64_t ptr) {
         size_t chunk = room < pageRemaining ? room : pageRemaining;
         if (chunk > 64) chunk = 64;
         if (chunk == 0) break;
-        if (!ch_remote_read(addr, buf + got, (uint64_t)chunk)) return nil;
+        if (!sbl_read_remote(addr, buf + got, (uint64_t)chunk)) return nil;
         void *nul = memchr(buf + got, '\0', chunk);
         if (nul) return [NSString stringWithUTF8String:buf];
         got += chunk;
@@ -72,37 +126,64 @@ static NSString * _Nullable sbl_remote_cstr(uint64_t ptr) {
 static int sbl_remote_errno(void) {
     uint64_t ep = sbl_rc("__error", 0, 0, 0, 0);
     int broken = -1;
-    if (ep && ch_remote_read(ep, &broken, sizeof(broken))) return broken;
+    if (ep && sbl_read_remote(ep, &broken, sizeof(broken))) return broken;
     return -1;
 }
 
 static NSString * _Nullable sbl_data_hash(NSData *data) {
     if (!data.length) return nil;
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    uint64_t hash = SBL_FNV_OFFSET;
-    for (NSUInteger i = 0; i < data.length; i++) {
-        hash ^= (uint64_t)bytes[i];
-        hash *= SBL_FNV_PRIME;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {0};
+    if (!CC_SHA256(data.bytes, (CC_LONG)data.length, digest)) return nil;
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
     }
-    return [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
+    return hex;
 }
 
-static NSArray<NSString *> *sbl_candidate_dirs(NSMutableArray<NSString *> *notes) {
-    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+/// Resolves a directory inside SpringBoard so candidate paths that are aliases
+/// (for example /var/tmp and /private/var/tmp) collapse to one entry.
+static NSString * _Nullable sbl_remote_realpath(NSString *path, BOOL *resolvedOK) {
+    if (resolvedOK) *resolvedOK = NO;
+    uint64_t p = sbl_alloc_str(path.fileSystemRepresentation);
+    if (!p) return nil;
+    uint64_t out = sbl_rc("realpath", p, 0, 0, 0);
+    BOOL callOK = r_last_call_ok();
+    sbl_free_remote(p);
+    if (!callOK || !out) return nil;
+    NSString *resolved = sbl_remote_cstr(out);
+    sbl_rc("free", out, 0, 0, 0);
+    if (!resolved.length) return nil;
+    if (resolvedOK) *resolvedOK = YES;
+    return resolved;
+}
 
-    uint64_t key = r_alloc_str("TMPDIR");
+static NSArray<NSString *> *sbl_candidate_dirs(NSMutableArray<NSString *> *notes,
+                                                BOOL * _Nullable allCanonical) {
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    NSMutableArray<NSString *> *raw = [NSMutableArray array];
+    BOOL canonicalComplete = YES;
+
+    uint64_t key = sbl_alloc_str("TMPDIR");
     if (!key) {
-        [notes addObject:@"r_alloc_str(TMPDIR) failed"];
+        [notes addObject:@"remote string allocation for TMPDIR failed"];
     } else {
         uint64_t val = sbl_rc("getenv", key, 0, 0, 0);
         BOOL callOK = r_last_call_ok();
-        r_free(key);
+        sbl_free_remote(key);
         if (!callOK) {
             [notes addObject:@"SpringBoard getenv(TMPDIR) failed; using fallbacks"];
         } else if (val) {
             NSString *tmp = sbl_remote_cstr(val);
             if (tmp.length) {
-                [dirs addObject:tmp];
+                while (tmp.length > 1 && [tmp hasSuffix:@"/"]) {
+                    tmp = [tmp substringToIndex:tmp.length - 1];
+                }
+                // /private/var/tmp and /var/tmp are the same APFS directory.
+                // Normalize the alias so Stop/Install cannot write the active
+                // config through its own alias and disable it accidentally.
+                if ([tmp isEqualToString:@"/private/var/tmp"]) tmp = @"/var/tmp";
+                [raw addObject:tmp];
             } else {
                 [notes addObject:@"SpringBoard TMPDIR was unreadable; using fallbacks"];
             }
@@ -113,21 +194,31 @@ static NSArray<NSString *> *sbl_candidate_dirs(NSMutableArray<NSString *> *notes
 
     // Do not use /tmp: it is a world-writable shared directory. /var/tmp is
     // kept only as a fallback for builds where SpringBoard's TMPDIR is not
-    // usable by dlopen. Files are still created O_EXCL|O_NOFOLLOW and renamed
-    // atomically.
-    for (NSString *fallback in @[@"/var/tmp", @"/private/var/tmp"]) {
-        if (![dirs containsObject:fallback]) [dirs addObject:fallback];
+    // usable by dlopen. /private/var/tmp is intentionally not added separately
+    // because it is an alias of /var/tmp and duplicates would corrupt config
+    // maintenance logic. Files are created O_EXCL|O_NOFOLLOW and renamed.
+    for (NSString *fallback in @[@"/var/tmp"]) {
+        if (![raw containsObject:fallback]) [raw addObject:fallback];
     }
+    for (NSString *rawDir in raw) {
+        BOOL ok = NO;
+        NSString *resolved = sbl_remote_realpath(rawDir, &ok);
+        if (!ok) canonicalComplete = NO;
+        NSString *dir = (ok && resolved.length) ? resolved : rawDir;
+        if (![dirs containsObject:dir]) [dirs addObject:dir];
+    }
+    if (allCanonical) *allCanonical = canonicalComplete;
     return dirs;
 }
 
 static BOOL sbl_remote_file_exists(NSString *path) {
     if (path.length == 0) return NO;
-    uint64_t p = r_alloc_str(path.fileSystemRepresentation);
+    uint64_t p = sbl_alloc_str(path.fileSystemRepresentation);
     if (!p) return NO;
     uint64_t rc = sbl_rc("access", p, 0 /* F_OK */, 0, 0);
-    r_free(p);
-    return r_last_call_ok() && rc == 0;
+    BOOL callOK = r_last_call_ok();
+    sbl_free_remote(p);
+    return callOK && rc == 0;
 }
 
 /// Writes data atomically inside SpringBoard: temp file -> fsync -> close ->
@@ -136,8 +227,8 @@ static NSString * _Nullable sbl_remote_write_file(NSString *path, NSData *data) 
     if (path.length == 0 || data.length == 0) return @"empty path or data";
 
     NSString *tmpPath = [path stringByAppendingFormat:@".tmp.%08x", arc4random()];
-    uint64_t tmpRemote = r_alloc_str(tmpPath.fileSystemRepresentation);
-    uint64_t finalRemote = r_alloc_str(path.fileSystemRepresentation);
+    uint64_t tmpRemote = sbl_alloc_str(tmpPath.fileSystemRepresentation);
+    uint64_t finalRemote = sbl_alloc_str(path.fileSystemRepresentation);
     uint64_t mem = 0;
     uint64_t fdRaw = 0;
     int32_t fd = -1;
@@ -146,7 +237,7 @@ static NSString * _Nullable sbl_remote_write_file(NSString *path, NSData *data) 
     size_t offset = 0;
 
     if (!tmpRemote || !finalRemote) {
-        failure = @"r_alloc_str failed";
+        failure = @"remote string allocation failed";
         goto cleanup;
     }
 
@@ -159,7 +250,7 @@ static NSString * _Nullable sbl_remote_write_file(NSString *path, NSData *data) 
     while (offset < data.length) {
         uint64_t n = (uint64_t)data.length - (uint64_t)offset;
         if (n > 0x4000) n = 0x4000;
-        if (!ch_remote_write(mem + (uint64_t)offset,
+        if (!sbl_write_remote(mem + (uint64_t)offset,
                              (const uint8_t *)data.bytes + offset, n)) {
             failure = [NSString stringWithFormat:@"remote_write failed at %lu",
                        (unsigned long)offset];
@@ -227,33 +318,33 @@ cleanup:
     if (fd >= 0) sbl_rc("close", fdRaw, 0, 0, 0);
     if (tempCreated && tmpRemote) sbl_rc("unlink", tmpRemote, 0, 0, 0);
     if (mem) sbl_rc("free", mem, 0, 0, 0);
-    if (tmpRemote) r_free(tmpRemote);
-    if (finalRemote) r_free(finalRemote);
+    if (tmpRemote) sbl_free_remote(tmpRemote);
+    if (finalRemote) sbl_free_remote(finalRemote);
     return failure;
 }
 
 static NSString * _Nullable sbl_probe_loaded(NSString *dylibPath, BOOL *loaded) {
     if (loaded) *loaded = NO;
-    uint64_t rpath = r_alloc_str(dylibPath.fileSystemRepresentation);
-    if (!rpath) return @"r_alloc_str failed for dylib path";
-    uint64_t handle = r_dlsym_call(SBL_TIMEOUT, "dlopen", rpath,
-                                   (uint64_t)(RTLD_NOW | RTLD_NOLOAD),
-                                   0, 0, 0, 0, 0, 0);
+    uint64_t rpath = sbl_alloc_str(dylibPath.fileSystemRepresentation);
+    if (!rpath) return @"remote string allocation failed for dylib path";
+    uint64_t handle = sbl_call8("dlopen", rpath,
+                                 (uint64_t)(RTLD_NOW | RTLD_NOLOAD),
+                                 0, 0, 0, 0, 0, 0);
     BOOL callOK = r_last_call_ok();
-    r_free(rpath);
+    sbl_free_remote(rpath);
     if (!callOK) return @"dlopen(RTLD_NOLOAD) call failed";
     if (loaded) *loaded = (handle != 0);
     return nil;
 }
 
 static NSString * _Nullable sbl_load_dylib(NSString *dylibPath) {
-    uint64_t rpath = r_alloc_str(dylibPath.fileSystemRepresentation);
-    if (!rpath) return @"r_alloc_str failed for dylib path";
-    uint64_t handle = r_dlsym_call(SBL_TIMEOUT, "dlopen", rpath,
-                                   (uint64_t)(RTLD_NOW | RTLD_LOCAL),
-                                   0, 0, 0, 0, 0, 0);
+    uint64_t rpath = sbl_alloc_str(dylibPath.fileSystemRepresentation);
+    if (!rpath) return @"remote string allocation failed for dylib path";
+    uint64_t handle = sbl_call8("dlopen", rpath,
+                                 (uint64_t)(RTLD_NOW | RTLD_LOCAL),
+                                 0, 0, 0, 0, 0, 0);
     BOOL callOK = r_last_call_ok();
-    r_free(rpath);
+    sbl_free_remote(rpath);
     if (!callOK) return @"dlopen call failed";
     if (handle != 0) return nil;
 
@@ -262,7 +353,7 @@ static NSString * _Nullable sbl_load_dylib(NSString *dylibPath) {
     return why.length ? why : @"dlopen returned NULL and dlerror was unavailable";
 }
 
-/// Verifies a staged file's size and FNV-1a hash by reading it through
+/// Verifies a staged file's size and SHA-256 hash by reading it through
 /// SpringBoard. Used so a pre-existing file in a shared directory is never
 /// trusted or loaded based on filename/size alone.
 static NSString * _Nullable sbl_remote_verify_file(NSString *path, uint64_t expectedSize,
@@ -270,11 +361,11 @@ static NSString * _Nullable sbl_remote_verify_file(NSString *path, uint64_t expe
     if (path.length == 0 || expectedSize == 0 || expectedHash.length == 0) {
         return @"invalid verification parameters";
     }
-    uint64_t rpath = r_alloc_str(path.fileSystemRepresentation);
-    if (!rpath) return @"r_alloc_str failed for verification";
+    uint64_t rpath = sbl_alloc_str(path.fileSystemRepresentation);
+    if (!rpath) return @"remote string allocation failed for verification";
     uint64_t fdRaw = sbl_rc("open", rpath, (uint64_t)(O_RDONLY | O_NOFOLLOW), 0, 0);
     BOOL openOK = r_last_call_ok();
-    r_free(rpath);
+    sbl_free_remote(rpath);
     int32_t fd = (int32_t)(uint32_t)fdRaw;
     if (!openOK || fd < 0) {
         return [NSString stringWithFormat:@"verify open errno %d", sbl_remote_errno()];
@@ -307,7 +398,8 @@ static NSString * _Nullable sbl_remote_verify_file(NSString *path, uint64_t expe
 
     uint8_t chunk[0x4000];
     uint64_t remaining = expectedSize;
-    uint64_t hash = SBL_FNV_OFFSET;
+    CC_SHA256_CTX context;
+    CC_SHA256_Init(&context);
     NSString *failure = nil;
     while (remaining > 0) {
         uint64_t want = remaining > (uint64_t)chunkSize ? (uint64_t)chunkSize : remaining;
@@ -316,21 +408,23 @@ static NSString * _Nullable sbl_remote_verify_file(NSString *path, uint64_t expe
             failure = [NSString stringWithFormat:@"verify read errno %d", sbl_remote_errno()];
             break;
         }
-        if (!ch_remote_read(mem, chunk, (uint64_t)n)) {
-            failure = @"verify ch_remote_read failed";
+        if (!sbl_read_remote(mem, chunk, (uint64_t)n)) {
+            failure = @"verify remote read failed";
             break;
         }
-        for (int64_t i = 0; i < n; i++) {
-            hash ^= (uint64_t)chunk[i];
-            hash *= SBL_FNV_PRIME;
-        }
+        CC_SHA256_Update(&context, chunk, (CC_LONG)n);
         remaining -= (uint64_t)n;
     }
 
     sbl_rc("close", fdRaw, 0, 0, 0);
     sbl_rc("free", mem, 0, 0, 0);
     if (failure) return failure;
-    NSString *remoteHash = [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {0};
+    CC_SHA256_Final(digest, &context);
+    NSMutableString *remoteHash = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [remoteHash appendFormat:@"%02x", digest[i]];
+    }
     if (![remoteHash isEqualToString:expectedHash]) {
         return [NSString stringWithFormat:@"content hash mismatch (remote %@, local %@)",
                 remoteHash, expectedHash];
@@ -366,22 +460,28 @@ static NSData * _Nullable sbl_bundled_dylib(void) {
     ];
     for (NSString *candidate in candidates) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-            return [NSData dataWithContentsOfFile:candidate];
+            NSData *data = [NSData dataWithContentsOfFile:candidate];
+            if (data.length) return data;
         }
     }
 
     NSString *path = [[NSBundle mainBundle] pathForResource:SBL_DYLIB_RESOURCE
                                                      ofType:@"dylib"];
-    if (!path.length) {
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                             NSUserDomainMask, YES).firstObject;
-        if (docs.length) {
-            NSString *candidate = [docs stringByAppendingPathComponent:@"StatusBarLive.dylib"];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) path = candidate;
+    if (path.length) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (data.length) return data;
+    }
+
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                         NSUserDomainMask, YES).firstObject;
+    if (docs.length) {
+        NSString *candidate = [docs stringByAppendingPathComponent:@"StatusBarLive.dylib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
+            NSData *data = [NSData dataWithContentsOfFile:candidate];
+            if (data.length) return data;
         }
     }
-    if (!path.length) return nil;
-    return [NSData dataWithContentsOfFile:path];
+    return nil;
 }
 
 /// Reads at most maxBytes from the tail of a file inside SpringBoard.
@@ -395,14 +495,14 @@ static NSData * _Nullable sbl_remote_read_tail(NSString *path, NSUInteger maxByt
         return nil;
     }
 
-    uint64_t rpath = r_alloc_str(path.fileSystemRepresentation);
+    uint64_t rpath = sbl_alloc_str(path.fileSystemRepresentation);
     if (!rpath) {
-        if (errorOut) *errorOut = @"r_alloc_str failed";
+        if (errorOut) *errorOut = @"remote string allocation failed";
         return nil;
     }
     uint64_t fdRaw = sbl_rc("open", rpath, (uint64_t)(O_RDONLY | O_NOFOLLOW), 0, 0);
     BOOL openOK = r_last_call_ok();
-    r_free(rpath);
+    sbl_free_remote(rpath);
     int32_t fd = (int32_t)(uint32_t)fdRaw;
     if (!openOK || fd < 0) {
         if (errorOut) {
@@ -451,8 +551,8 @@ static NSData * _Nullable sbl_remote_read_tail(NSString *path, NSUInteger maxByt
             break;
         }
         uint8_t chunk[1024];
-        if (!ch_remote_read(mem, chunk, (uint64_t)n)) {
-            failure = @"ch_remote_read failed for log data";
+        if (!sbl_read_remote(mem, chunk, (uint64_t)n)) {
+            failure = @"remote read failed for log data";
             break;
         }
         [out appendBytes:chunk length:(NSUInteger)n];
@@ -494,7 +594,8 @@ static NSString * _Nonnull sbl_install_locked(NSString *mode) {
     NSString *dylibFile = [NSString stringWithFormat:@"StatusBarLive-%@.dylib", hash];
 
     NSMutableArray<NSString *> *notes = [NSMutableArray array];
-    NSArray<NSString *> *dirs = sbl_candidate_dirs(notes);
+    BOOL canonicalComplete = NO;
+    NSArray<NSString *> *dirs = sbl_candidate_dirs(notes, &canonicalComplete);
     if (dirs.count == 0) {
         return [NSString stringWithFormat:@"ERR: no usable SpringBoard staging directory\n%@",
                 [notes componentsJoinedByString:@"\n"]];
@@ -557,11 +658,36 @@ static NSString * _Nonnull sbl_install_locked(NSString *mode) {
             continue;
         }
 
+        // Only when every candidate directory was canonicalized by realpath
+        // can we safely update the "other" directories without touching the
+        // active config through an alias of the same file.
+        NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+        if (canonicalComplete) {
+            NSData *disabled = sbl_config_data(@"probe", NO, hash);
+            for (NSString *otherDir in dirs) {
+                if ([otherDir isEqualToString:dir]) continue;
+                NSString *otherConfig = [otherDir stringByAppendingPathComponent:SBL_CONFIG_FILE];
+                if (!sbl_remote_file_exists(otherConfig)) continue;
+                NSString *otherErr = disabled.length
+                    ? sbl_remote_write_file(otherConfig, disabled)
+                    : @"could not build disabled config";
+                if (otherErr) {
+                    [warnings addObject:[NSString stringWithFormat:@"%@: %@", otherDir, otherErr]];
+                }
+            }
+        } else {
+            [warnings addObject:@"candidate directories could not be canonicalized; stale configs in other directories were left untouched"];
+        }
+
         [[NSUserDefaults standardUserDefaults] setObject:dir forKey:SBL_LAST_DIR_KEY];
-        return [NSString stringWithFormat:
+        NSMutableString *message = [NSMutableString stringWithFormat:
             @"OK: StatusBarLive %@ in SpringBoard (%@)\ndylib: %@\nconfig: %@\nlog: %@",
             loaded ? @"was already loaded; config updated" : @"loaded",
             mode, dylibPath, configPath, logPath];
+        if (warnings.count) {
+            [message appendFormat:@"\nwarnings:\n%@", [warnings componentsJoinedByString:@"\n"]];
+        }
+        return message;
     }
 
     [notes insertObject:@"StatusBarLive install failed" atIndex:0];
@@ -576,7 +702,7 @@ static NSString * _Nonnull sbl_stop_locked(void) {
 
     NSMutableArray<NSString *> *targets = [NSMutableArray array];
     NSMutableArray<NSString *> *notes = [NSMutableArray array];
-    for (NSString *dir in sbl_candidate_dirs(notes)) {
+    for (NSString *dir in sbl_candidate_dirs(notes, NULL)) {
         NSString *configPath = [dir stringByAppendingPathComponent:SBL_CONFIG_FILE];
         if (![targets containsObject:configPath] && sbl_remote_file_exists(configPath)) {
             [targets addObject:configPath];
@@ -612,7 +738,7 @@ static NSString * _Nullable sbl_default_log_path(void) {
         if (sbl_remote_file_exists(candidate)) return candidate;
     }
     NSMutableArray<NSString *> *notes = [NSMutableArray array];
-    for (NSString *dir in sbl_candidate_dirs(notes)) {
+    for (NSString *dir in sbl_candidate_dirs(notes, NULL)) {
         NSString *candidate = [dir stringByAppendingPathComponent:SBL_LOG_FILE];
         if (sbl_remote_file_exists(candidate)) return candidate;
     }
@@ -625,40 +751,61 @@ NSString *StatusBarLiveInstall(NSString *mode) {
     if (![@[@"probe", @"statbar", @"nsbar"] containsObject:m]) {
         return [NSString stringWithFormat:@"ERR: unknown StatusBarLive mode: %@", mode];
     }
+    // Serialize SBL operations and keep the expected session in a static that
+    // every remote-call wrapper re-checks. This does not replace CHRemote's
+    // lifecycle gate; it catches unrelated code rebinding the shared session.
+    pthread_mutex_lock(&gSBLOperationMutex);
     if (!ch_remote_begin_operation()) {
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return @"ERR: RemoteCall is draining or suspended; retry once lara is active";
     }
     RemoteCall *proc = ch_remote_get_session();
     NSString *sessionError = sbl_session_error(proc);
     if (sessionError) {
         ch_remote_end_operation();
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return sessionError;
     }
 
+    gSBLExpectedSession = proc;
+    gSBLSessionLost = NO;
     NSString *result = sbl_install_locked(m);
-    if ([result hasPrefix:@"OK"] && ch_remote_get_session() != proc) {
-        result = @"ERR: RemoteCall session changed during StatusBarLive install";
+    BOOL sessionLost = gSBLSessionLost || ch_remote_get_session() != proc;
+    gSBLExpectedSession = nil;
+    gSBLSessionLost = NO;
+    if (sessionLost) {
+        result = @"ERR: shared RemoteCall session changed during StatusBarLive install; partial files may remain";
     }
     ch_remote_end_operation();
+    pthread_mutex_unlock(&gSBLOperationMutex);
     return result;
 }
 
 NSString *StatusBarLiveStop(void) {
+    pthread_mutex_lock(&gSBLOperationMutex);
     if (!ch_remote_begin_operation()) {
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return @"ERR: RemoteCall is draining or suspended; retry once lara is active";
     }
     RemoteCall *proc = ch_remote_get_session();
     NSString *sessionError = sbl_session_error(proc);
     if (sessionError) {
         ch_remote_end_operation();
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return sessionError;
     }
 
+    gSBLExpectedSession = proc;
+    gSBLSessionLost = NO;
     NSString *result = sbl_stop_locked();
-    if ([result hasPrefix:@"OK"] && ch_remote_get_session() != proc) {
-        result = @"ERR: RemoteCall session changed during StatusBarLive stop";
+    BOOL sessionLost = gSBLSessionLost || ch_remote_get_session() != proc;
+    gSBLExpectedSession = nil;
+    gSBLSessionLost = NO;
+    if (sessionLost) {
+        result = @"ERR: shared RemoteCall session changed during StatusBarLive stop";
     }
     ch_remote_end_operation();
+    pthread_mutex_unlock(&gSBLOperationMutex);
     return result;
 }
 
@@ -666,16 +813,21 @@ NSString *StatusBarLiveReadLogTail(NSString * _Nullable logPath) {
     if (logPath.length && ![logPath.lastPathComponent isEqualToString:SBL_LOG_FILE]) {
         return @"ERR: StatusBarLiveReadLogTail only accepts a StatusBarLive.log path";
     }
+    pthread_mutex_lock(&gSBLOperationMutex);
     if (!ch_remote_begin_operation()) {
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return @"ERR: RemoteCall is draining or suspended; retry once lara is active";
     }
     RemoteCall *proc = ch_remote_get_session();
     NSString *sessionError = sbl_session_error(proc);
     if (sessionError) {
         ch_remote_end_operation();
+        pthread_mutex_unlock(&gSBLOperationMutex);
         return sessionError;
     }
 
+    gSBLExpectedSession = proc;
+    gSBLSessionLost = NO;
     NSString *path = logPath.length ? logPath : sbl_default_log_path();
     NSString *result = nil;
     if (!path.length) {
@@ -693,7 +845,14 @@ NSString *StatusBarLiveReadLogTail(NSString * _Nullable logPath) {
                       (unsigned long)tail.length, path, text ?: @""];
         }
     }
+    BOOL sessionLost = gSBLSessionLost || ch_remote_get_session() != proc;
+    gSBLExpectedSession = nil;
+    gSBLSessionLost = NO;
+    if (sessionLost) {
+        result = @"ERR: shared RemoteCall session changed while reading the StatusBarLive log";
+    }
 
     ch_remote_end_operation();
+    pthread_mutex_unlock(&gSBLOperationMutex);
     return result;
 }

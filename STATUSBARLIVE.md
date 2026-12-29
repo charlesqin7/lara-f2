@@ -29,11 +29,11 @@ SpringBoard 进程内
   - `statbar`：在状态栏**下方**显示悬浮 pill，内容为电池温度（默认 °C）+ 空闲 RAM，默认 2 秒刷新；
   - `nsbar`：在状态栏下方显示下载/上传速率，默认 1 秒刷新。
 - 配置热加载：每 2 秒检查同目录 `StatusBarLive.json` 的 inode / mtime / size，变化后重新读取。
-- 身份隔离：dylib 计算自身文件内容的 FNV-1a 64 位哈希，并与配置里的 `dylib` 字段比较。哈希不匹配的旧实例会自行隐藏 overlay 并取消采样 timer，不会与新版本争抢显示。
+- 身份隔离：dylib 计算自身文件内容的 SHA-256，并与配置里的 `dylib` 字段比较。缺少该字段或哈希不匹配的实例一律停用（fail closed）；哈希不匹配的旧实例会隐藏 overlay 并取消采样 timer，不会与新版本争抢显示。
 - 停止语义：`Stop / Hide` 把配置写成 `enabled: false`。实例隐藏 overlay、取消采样 timer、停止心跳日志；**2 秒配置监视器仍会运行**，因为卸载已加载的 Mach-O 镜像需要 respring。
 - 空值安全：IOKit / `host_statistics64` / `getifaddrs` 失败时显示 `--`；所有 UIKit 操作都在主线程。
 - 日志轮转：`StatusBarLive.log` 超过约 512 KB 时重开截断。
-- 网络统计：只累计 `en*`（Wi-Fi）和 `pdp_ip*`（蜂窝）且 `IFF_UP` 的接口，避免 VPN 的 `utun`/`ipsec` 等虚拟层重复计数；对 32 位 `if_data` 计数器按接口做回绕安全差分。
+- 网络统计：只累计 `en*`（Wi-Fi）和 `pdp_ip*`（蜂窝）且 `IFF_UP` 的接口，避免 VPN 的 `utun`/`ipsec` 等虚拟层重复计数；对 32 位 `if_data` 计数器按接口做回绕安全差分，并把中段计数骤降按接口重置处理（避免虚假 GB 级尖峰）；重新进入 nsbar 时清空静态基线。
 - 场景适配：监听 scene 激活/停用/断开通知以及 `UIApplicationDidBecomeActiveNotification`，发现新的前台活跃 `UIWindowScene` 时重建窗口；窗口层级为 `UIWindowLevelStatusBar - 1`（低于系统状态栏，也低于 Alert），pill 放在状态栏下方，避免盖住时钟/电量。
 
 ### 1.2 lara 端
@@ -41,12 +41,13 @@ SpringBoard 进程内
 - `lara/classes/StatusBarLiveInstaller.{h,m}`：
   - 使用**共享** `CHRemote` SpringBoard 会话（`ch_remote_get_session()`），并校验 session 非空、未损坏、目标存活、目标名确为 `SpringBoard`；
   - 安装、停止、读取日志都包在 `ch_remote_begin_operation()` / `ch_remote_end_operation()` 里，生命周期切换 / Destroy Remotecall 会等待整个操作；
-  - dylib 以内容哈希命名 `StatusBarLive-<fnv64>.dylib`，**不覆盖可能已被 dlopen 映射的路径**；
+  - 三个公开入口额外用互斥锁串行化；每个 RPC/内存读写包装前都会重新确认共享 session 仍是本次校验过的 SpringBoard 对象，降低其他功能中途直接 `ch_remote_set_session()` 的风险；
+  - dylib 以内容哈希命名 `StatusBarLive-<sha256>.dylib`，**不覆盖可能已被 dlopen 映射的路径**；
   - 首次安装后使用 `dlopen(path, RTLD_NOW | RTLD_NOLOAD)` 判断是否已加载；同一份二进制重复安装只原子更新配置，不重复加载；
-  - 对已存在或刚写入的 dylib，会再通过 SpringBoard 读取并校验大小与 FNV-1a 哈希后才 `dlopen`；已加载镜像校验失败时拒绝覆盖并提示 respring；
-  - 新/旧版本切换时，新二进制写入新路径，旧实例通过配置 `dylib` 字段自行停用；
+  - 对已存在或刚写入的 dylib，会再通过 SpringBoard 读取并校验大小与 SHA-256 后才 `dlopen`；已加载镜像校验失败时拒绝覆盖并提示 respring；
+  - 新/旧版本切换时，新二进制写入新路径，旧实例通过配置 `dylib` 字段自行停用；安装成功且所有候选目录都经 `realpath` 规范化时，还会把其他候选目录中已有配置改为 disabled，防止跨目录残留旧实例；
   - dylib 和配置都通过 SpringBoard 内的“临时文件 → `fsync` → `close` → `rename`”原子写入，临时文件使用 `O_CREAT | O_EXCL | O_NOFOLLOW`；
-  - 候选目录为 SpringBoard 的 `TMPDIR`，以及 `/var/tmp`、`/private/var/tmp` 回退；不再使用 `/tmp`；
+  - 候选目录为 SpringBoard 的 `TMPDIR`，以及 `/var/tmp` 回退；不再使用 `/private/var/tmp`（与 `/var/tmp` 是同一目录，经 `realpath` 去重）或 `/tmp`；
   - `dlopen` 失败时远程调用 `dlerror()` 返回实际错误；`dlerror()` / `TMPDIR` 读取失败不会被当成有效字符串；
   - 提供 `StatusBarLiveReadLogTail`，在 SpringBoard 内 `open/lseek/read` 日志尾部（最多 4096 字节）并回传，不依赖 Filza/Files 访问 SpringBoard 容器。
 - `lara/views/app/StatusBarLiveSection.swift`：
@@ -167,11 +168,12 @@ unzip -l build/lara.ipa | grep StatusBarLive
 
 1. SpringBoard 进程的 `TMPDIR`
 2. `/var/tmp`
-3. `/private/var/tmp`
+
+`/private/var/tmp` 与 `/var/tmp` 是同一目录，安装器会用 SpringBoard 内的 `realpath` 规范化并去重，不会把同一文件当两个候选重复处理。
 
 成功目录中会放置：
 
-- `StatusBarLive-<fnv64>.dylib`
+- `StatusBarLive-<sha256>.dylib`
 - `StatusBarLive.json`
 - `StatusBarLive.log`（dylib 启动后创建/轮转）
 
@@ -183,16 +185,16 @@ unzip -l build/lara.ipa | grep StatusBarLive
   "mode": "statbar",
   "refresh": 2.0,
   "celsius": true,
-  "dylib": "0123456789abcdef"
+  "dylib": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
-- `dylib`：dylib 自身文件内容的 FNV-1a 64 位哈希；不匹配的实例会停用自己。
+- `dylib`：dylib 自身文件内容的 SHA-256（必填）；缺失或不匹配的实例会停用自己。
 - `mode`：`probe`、`statbar`、`nsbar`。
 - `refresh` 限制在 1.0–30.0 秒，数据 timer 固定 1 秒，采样按 `round(refresh)` 个 tick 执行。
 - 配置监视器每 2 秒读一次；配置变化最多约 2 秒生效（不需要重新 dlopen）。
 - 安装器先 dlopen，再原子写配置；首次加载的 dylib 会先处于 disabled，配置写入后自动启用。
-- 旧版本的 dylib 文件会保留在目录中（不删除、不覆盖）；配置里的 `dylib` 字段只允许当前哈希的实例活动，旧实例会自动停用。respring 后旧镜像不再加载。
+- 旧版本的 dylib 文件会保留在目录中（不删除、不覆盖）；配置里的 `dylib` 字段只允许当前哈希的实例活动，旧实例会自动停用。安装成功后还会尝试禁用其他候选目录中的旧配置（要求所有候选目录均成功 `realpath`）。respring 后旧镜像不再加载。
 
 `Read Log Tail` 只读取 `StatusBarLive.log` 最后 4096 字节；日志按约 512 KB 轮转。
 
@@ -250,24 +252,48 @@ STATUSBARLIVE.md                                  # 本文件
 - **没有息屏暂停**：启用状态下数据 timer 仍每秒运行，会增加少量耗电。
 - **不能卸载**：Stop 仅停用 overlay/采样，配置监视器仍需运行，直到 respring；respring 后 dylib 消失。
 - **构建产物签名**：ad-hoc dylib 和最终侧载重签是两件事；未验证最终 IPA 中 dylib 的签名身份。
-- **共享目录回退**：优先使用 SpringBoard 的 TMPDIR；回退到 `/var/tmp` / `/private/var/tmp` 时文件位于共享可写目录。文件名含内容哈希，临时文件用 `O_EXCL|O_NOFOLLOW`、最终以原子 rename 发布，并在 dlopen 前通过 SpringBoard 回读校验大小与 FNV 哈希；仍需在设备上确认这些目录的权限模型。
+- **共享目录回退**：优先使用 SpringBoard 的 TMPDIR；回退到 `/var/tmp` 时文件位于共享可写目录。文件名含 SHA-256，临时文件用 `O_EXCL|O_NOFOLLOW`、最终以原子 rename 发布，并在 dlopen 前通过 SpringBoard 回读校验大小与 SHA-256。回读校验到 dlopen 之间仍存在理论上的 TOCTOU 窗口，需在设备上确认目录权限模型。
 - **文档/上游变化**：基于 `v2.0.4-terminus`（`57f0b45`，terminus-only 预发布分支，非 main）。上游后续版本可能改变 RemoteCall/生命周期 API，合入前请重新检查。
 
 ---
 
-## 8. 独立审查与已修复项
+## 8. 独立审查与修复状态
 
-独立 review agent 对 `lara-f2-terminus-2.0.4` 的本地改动给出“不通过，不能直接进入设备验证”的初版结论，发现并确认：
+独立第三方 review agent 只读审查了 `lara-f2-terminus-2.0.4` 中 `57f0b45..HEAD` 的全部本地改动（10 个唯一文件）、构建脚本、workflow、文档和导出补丁。第一轮结论为“不通过，不能直接进入设备验证”，第二轮确认 **没有剩余 Blocker**，可以进入真实 Xcode 构建阶段。两轮均未代跑真实 Apple Clang/Xcode/真机。
 
-- **Blocker**：`SBLReadNetBytes` 形参与局部变量同名（Clang `redefinition`）——已改为显式输入/输出参数并重写网络统计；
-- **Blocker**：安装入口错误依赖 `remote_call_has_local_state()`（只检查 `gCYProc`）——已改用共享 `CHRemote` 会话；
-- **High**：安装/停止未纳入整段 operation drain——已加 `ch_remote_begin_operation/end_operation`；
-- **High**：重复安装覆盖已映射 dylib、旧实例继续运行——已改为内容哈希文件名 + 配置身份字段；
-- **High**：UIWindow 只绑定首次场景——已加场景通知与重建，但仍需真机验证；
-- **Medium**：配置非原子、网络计数器回绕/虚拟接口重复计数、窗口层级过高、Stop 只隐藏 UI、probe 日志无法回读、共享目录路径风险、签名链不完整；以及若干 Low（open 返回值符号判断、远程字符串截断、fsync/close 检查、RTLD_LOCAL、日志轮转、定时器创建检查等）——代码中已逐项处理；
-- **文档**：已按实际行为更新（Stop 不等于卸载、日志需用 Read Log Tail、窗口位置/场景限制、最终重签要求）。
+### 第一轮发现及当前状态
 
-仍需注意：本环境无法运行 Xcode/Apple Clang，也不能真机验证；review agent 报告中要求真实构建和设备确认的项目（AMFI、场景可见性、不同重签工具行为）必须在 Mac/设备上继续验证。
+| 项目 | 状态 | 说明 |
+|---|---|---|
+| Blocker：`SBLReadNetBytes` 形参与局部变量重名 | 已修 | 重写为 `SBLReadNetRates`，不再有同名变量；tree-sitter 之外的 C 规则由 reviewer 用最小 Clang 复现确认过旧问题是真实错误 |
+| Blocker：用 `remote_call_has_local_state()`/`gCYProc` 判就绪 | 已修 | 改用共享 `CHRemote` session，校验 SpringBoard、存活、非 broken |
+| High：未纳入整段 operation drain | 已修（标准 teardown） | Install/Stop/ReadLogTail 均使用 `ch_remote_begin_operation/end_operation` |
+| High：重复安装覆盖已映射 dylib、旧实例竞争 | 已修 | SHA-256 文件名、`RTLD_NOLOAD`、已加载只更新配置、配置 hash 身份隔离、回读校验 |
+| High：UIWindow 场景绑定 | 部分修，需真机 | 已监听 scene/应用激活并重建窗口；跨 App、锁屏可见性仍是架构级验证项 |
+| Medium：配置非原子 | 已修 | temp + fsync + close + rename；读端按 inode/mtime/nsec/size |
+| Medium：网络计数器回绕/虚拟接口重复计数 | 已修 | 只统计 en/pdp_ip，逐接口差分；回绕 vs 重置的启发式、nsbar 重启清空基线 |
+| Medium：窗口层级过高、盖住状态栏 | 已修 | `UIWindowLevelStatusBar - 1`，pill 位于状态栏下方 |
+| Medium：Stop 只隐藏但文案夸大 | 已修 | 禁用时取消采样 source、停止心跳；配置监视器仍保留并如实说明 |
+| Medium：probe 日志无法回读 | 已修 | 新增远程日志尾部读取 + SwiftUI 展示 |
+| Medium：共享目录/符号链接风险 | 部分修 | 去掉 `/tmp`，O_EXCL/O_NOFOLLOW，原子 rename，TMPDIR 优先，SHA-256 回读；`/var/tmp` 共享路径与校验→dlopen TOCTOU 仍需设备/权限验证 |
+| Medium：签名链不完整 | 部分修 | dylib 改放 `Frameworks/`、构建脚本验证签名/SHA/依赖、文档列出最终重签检查；最终 IPA 签名仍由外部重签工具决定 |
+| Low：open 返回值符号判断、远程字符串截断、fsync/close 检查、RTLD_LOCAL、日志轮转、timer 空检查、stdio、JSON fallback、mode 记忆等 | 已修 | 见相应实现和本文件更新 |
+
+### 第二轮发现及当前状态
+
+| 项目 | 状态 | 说明 |
+|---|---|---|
+| High：其他功能可在 SBL 操作中途直接换绑共享 session | 已加固，残余理论窗口 | 三个公开入口互斥串行化；每个 RPC/内存读写包装前重新校验 expected session；若发现换绑会中止并返回错误。其他模块在“最后一次检查”和实际 RPC 之间的极端并发换绑无法由本层彻底消除 |
+| High：跨 App/锁屏视觉可见性 | 未关闭（需真机） | 已加通知和窗口重建；timer 继续写日志不等于 pill 可见，两者必须分开测试 |
+| Medium：跨候选目录旧实例不会自动停用 | 已修（依赖 realpath 成功） | 候选目录经 SpringBoard `realpath` 规范化去重；安装成功后把其他目录的旧配置置为 disabled。若 realpath 失败则跳过并在结果中给 warning |
+| Medium：共享目录 + FNV + TOCTOU | 部分关闭 | 已改 SHA-256、回读校验；`/var/tmp` 回退的 TOCTOU 与目录权限模型仍需设备确认 |
+| Medium：最终 dylib 签名链 | 未关闭（流水线外） | 已把 dylib 放 `Frameworks/` 并对构建产物做 `codesign --verify`；最终侧载 IPA 中 dylib 的 Team ID/entitlements 需在 Mac/重签流程中实际检查 |
+| Low：`r_last_call_ok()` 在 `r_free` 后读取 | 已修 | 先保存 access 状态再释放远程字符串 |
+| Low：缺少/空 `dylib` 字段被当成匹配 | 已修 | 默认不匹配，只有字段存在且等于自身 SHA-256 才启用 |
+| Low：接口重置被当成回绕、停用后静态基线未清 | 已修 | 中段骤降按重置处理；进入/重启 nsbar 时清空基线 |
+| Low：Frameworks 文件存在但为空时不继续回退 | 已修 | 只有成功读到非空数据才返回，否则继续根目录/Documents 回退 |
+
+仍需注意：本环境无法运行 Xcode/Apple Clang，也不能真机验证；review agent 报告中要求真实构建和设备确认的项目（AMFI、场景可见性、不同重签工具行为、共享目录 TOCTOU）必须在 Mac/设备上继续验证。
 
 ---
 

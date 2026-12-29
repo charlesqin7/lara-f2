@@ -8,7 +8,7 @@
 //  RemoteCall dependency.
 //
 //  Staging contract (written by StatusBarLiveInstaller.m):
-//    - the image filename is StatusBarLive-<fnv64-of-dylib>.dylib;
+//    - the image filename is StatusBarLive-<sha256-of-dylib>.dylib;
 //    - StatusBarLive.json in the same directory contains at least
 //      enabled, mode, refresh, celsius, and a "dylib" identity hash;
 //    - an instance whose own hash does not match "dylib" disables itself and
@@ -22,6 +22,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <UIKit/UIKit.h>
 #import <IOKit/IOKitLib.h>
 #import <mach/mach.h>
@@ -61,19 +62,19 @@ static NSString *SBLDirectoryForImage(void) {
     return path.length ? path.stringByDeletingLastPathComponent : @"/var/tmp";
 }
 
-/// Same FNV-1a identity hash the installer computes over the bundled dylib.
+/// Same SHA-256 identity hash the installer computes over the bundled dylib.
 static NSString *SBLImageBuildHash(void) {
     NSString *path = SBLImagePath();
     if (!path.length) return @"";
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data.length) return @"";
-    const uint8_t *bytes = (const uint8_t *)data.bytes;
-    uint64_t hash = 14695981039346656037ULL;
-    for (NSUInteger i = 0; i < data.length; i++) {
-        hash ^= (uint64_t)bytes[i];
-        hash *= 1099511628211ULL;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH] = {0};
+    if (!CC_SHA256(data.bytes, (CC_LONG)data.length, digest)) return @"";
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
     }
-    return [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
+    return hex;
 }
 
 static double SBLReadBatteryTemperatureC(void) {
@@ -121,18 +122,33 @@ static BOOL SBLShouldCountInterface(const char *name, unsigned int flags) {
     return strncmp(name, "en", 2) == 0 || strncmp(name, "pdp_ip", 6) == 0;
 }
 
-/// if_data byte counters are 32-bit and wrap at 4 GiB. Diff each interface
-/// separately with modular arithmetic; never treat a wrap as zero traffic.
+static NSMutableDictionary<NSString *, NSNumber *> *SBLNetPrevious = nil;
+static double SBLNetPreviousTime = 0.0;
+static BOOL SBLNetHavePrevious = NO;
+
+static void SBLResetNetBaseline(void) {
+    SBLNetPrevious = nil;
+    SBLNetPreviousTime = 0.0;
+    SBLNetHavePrevious = NO;
+}
+
+/// if_data byte counters are 32-bit. A decrease near the 4 GiB boundary is a
+/// wrap; a decrease from mid-range is most likely an interface reset, so count
+/// the post-reset value instead of manufacturing a multi-gigabyte spike.
+static uint64_t SBLNetCounterDelta(uint32_t now, uint32_t before) {
+    if (now >= before) return (uint64_t)(now - before);
+    if (before < 0xF0000000U) return (uint64_t)now;
+    return (uint64_t)(0x100000000ULL - (uint64_t)before + (uint64_t)now);
+}
+
+/// Diff each physical interface separately; never treat a wrap/reset as zero
+/// traffic or add virtual interface layers on top of en*/pdp_ip*.
 static BOOL SBLReadNetRates(double *downBytesPerSecond, double *upBytesPerSecond) {
     if (downBytesPerSecond) *downBytesPerSecond = 0.0;
     if (upBytesPerSecond) *upBytesPerSecond = 0.0;
 
     struct ifaddrs *head = NULL;
     if (getifaddrs(&head) != 0 || !head) return NO;
-
-    static NSMutableDictionary<NSString *, NSNumber *> *previous = nil;
-    static double previousTime = 0.0;
-    static BOOL havePrevious = NO;
 
     double now = 0.0;
     struct timespec ts;
@@ -157,32 +173,28 @@ static BOOL SBLReadNetRates(double *downBytesPerSecond, double *upBytesPerSecond
         const struct if_data *data = (const struct if_data *)ifa->ifa_data;
         uint32_t inNow = data->ifi_ibytes;
         uint32_t outNow = data->ifi_obytes;
-        NSNumber *saved = previous[name];
+        NSNumber *saved = SBLNetPrevious[name];
         if (saved) {
             uint64_t packed = saved.unsignedLongLongValue;
             uint32_t inBefore = (uint32_t)(packed >> 32);
             uint32_t outBefore = (uint32_t)(packed & 0xFFFFFFFFULL);
-            totalInDelta += (inNow >= inBefore)
-                ? (uint64_t)(inNow - inBefore)
-                : (0x100000000ULL + (uint64_t)inNow - (uint64_t)inBefore);
-            totalOutDelta += (outNow >= outBefore)
-                ? (uint64_t)(outNow - outBefore)
-                : (0x100000000ULL + (uint64_t)outNow - (uint64_t)outBefore);
+            totalInDelta += SBLNetCounterDelta(inNow, inBefore);
+            totalOutDelta += SBLNetCounterDelta(outNow, outBefore);
         }
         uint64_t packedNow = ((uint64_t)inNow << 32) | (uint64_t)outNow;
         current[name] = [NSNumber numberWithUnsignedLongLong:packedNow];
     }
     freeifaddrs(head);
-    previous = current;
+    SBLNetPrevious = current;
 
-    if (!havePrevious) {
-        havePrevious = YES;
-        previousTime = now;
+    if (!SBLNetHavePrevious) {
+        SBLNetHavePrevious = YES;
+        SBLNetPreviousTime = now;
         return NO;
     }
-    double dt = now - previousTime;
+    double dt = now - SBLNetPreviousTime;
     if (dt <= 0.0) dt = 1.0;
-    previousTime = now;
+    SBLNetPreviousTime = now;
     if (downBytesPerSecond) *downBytesPerSecond = (double)totalInDelta / dt;
     if (upBytesPerSecond) *upBytesPerSecond = (double)totalOutDelta / dt;
     return YES;
@@ -245,6 +257,7 @@ static UIWindowScene *SBLBestWindowScene(void) {
 @property (nonatomic, strong) UIWindow *overlayWindow;
 @property (nonatomic, strong) UILabel *overlayLabel;
 @property (nonatomic, copy) NSString *overlayText;
+@property (nonatomic, copy) NSString *lastDataMode;
 @end
 
 @interface SBLController ()
@@ -290,11 +303,12 @@ static UIWindowScene *SBLBestWindowScene(void) {
     _enabled = NO; // fail closed until a matching config is read
     _refresh = 1.0;
     _celsius = YES;
-    _identityMatches = YES;
+    _identityMatches = NO;
     _configLoaded = NO;
     _tickCount = 0;
     _lastTempRead = 0.0;
     _cachedTempC = NAN;
+    _lastDataMode = nil;
     return self;
 }
 
@@ -407,7 +421,9 @@ static UIWindowScene *SBLBestWindowScene(void) {
     _configSize = exists ? st.st_size : 0;
 
     BOOL newEnabled = NO;
-    BOOL newIdentityMatches = YES;
+    // Fail closed: StatusBarLiveInstaller always writes "dylib". A config
+    // without it (manual/legacy) must not drive an unverified image.
+    BOOL newIdentityMatches = NO;
     BOOL parseFailed = NO;
     NSString *newMode = @"probe";
     double newRefresh = 1.0;
@@ -499,6 +515,7 @@ static UIWindowScene *SBLBestWindowScene(void) {
     } else if (_dataTimer) {
         dispatch_source_cancel(_dataTimer);
         _dataTimer = nil;
+        _lastDataMode = nil;
     }
 }
 
@@ -508,6 +525,10 @@ static UIWindowScene *SBLBestWindowScene(void) {
         _tickCount++;
 
         NSString *mode = self.mode;
+        if (![_lastDataMode isEqualToString:mode]) {
+            _lastDataMode = mode;
+            if ([mode isEqualToString:@"nsbar"]) SBLResetNetBaseline();
+        }
         if ([mode isEqualToString:@"probe"]) {
             [self writeLog:[NSString stringWithFormat:@"[probe] tick=%lu",
                             (unsigned long)_tickCount]];
