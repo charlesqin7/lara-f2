@@ -669,6 +669,9 @@ static NSString * _Nonnull sbl_install_locked(NSString *mode) {
             [notes addObject:[NSString stringWithFormat:@"%@ config: %@", dir, configErr]];
             continue;
         }
+        if (gSBLSessionLost) {
+            return @"ERR: shared RemoteCall session changed during install; no success state recorded";
+        }
 
         // Only when every candidate directory was canonicalized by realpath
         // can we safely update the "other" directories without touching the
@@ -737,6 +740,9 @@ static NSString * _Nonnull sbl_stop_locked(void) {
                 @"ERR: stop requested for %lu/%lu config(s), but:\n%@",
                 (unsigned long)okCount, (unsigned long)targets.count,
                 [errors componentsJoinedByString:@"\n"]];
+    }
+    if (gSBLSessionLost) {
+        return @"ERR: shared RemoteCall session changed during stop";
     }
     return [NSString stringWithFormat:
             @"OK: disabled %lu StatusBarLive config(s); overlay and sampling stop. Loaded dylib and its 2 s config watcher remain until respring",
